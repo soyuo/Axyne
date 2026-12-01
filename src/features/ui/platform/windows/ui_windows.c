@@ -1158,7 +1158,7 @@ static int axyne_completion_list_ensure(AxyneWindowState *state)
         WNDCLASSEXW list_class = { sizeof(list_class) };
         list_class.lpfnWndProc = axyne_completion_list_proc;
         list_class.hInstance = GetModuleHandleW(NULL);
-        list_class.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        list_class.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
         list_class.lpszClassName = L"AxyneCompletionList";
         registered = RegisterClassExW(&list_class) != 0;
         if (!registered) return 0;
