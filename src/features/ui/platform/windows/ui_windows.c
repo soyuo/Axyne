@@ -1319,35 +1319,100 @@ static void axyne_load_workspace_preferences(AxyneWindowState *state,
     } else axyne_apply_preferences(state);
 }
 
+/* Lines of the output control that fit in its client area. */
+static int axyne_output_visible_lines(HWND output)
+{
+    RECT client;
+    TEXTMETRICW metrics;
+    HDC dc = GetDC(output);
+    HFONT font = (HFONT)SendMessageW(output, WM_GETFONT, 0, 0);
+    HGDIOBJ old = font != NULL ? SelectObject(dc, font) : NULL;
+    int lines = 1;
+    if (GetTextMetricsW(dc, &metrics) && metrics.tmHeight > 0 && GetClientRect(output, &client))
+        lines = (client.bottom - client.top) / metrics.tmHeight;
+    if (old != NULL) SelectObject(dc, old);
+    ReleaseDC(output, dc);
+    return lines > 0 ? lines : 1;
+}
+
+/* Appends process output (active code page bytes) to the output control.
+ * The EDIT control only breaks lines at CR LF, so bare LF becomes CR LF and a
+ * lone CR (progress redraws) is dropped; "[stderr] " starts every stderr
+ * line rather than every read chunk. Text is appended in place (no full
+ * rewrite) and the view follows the end unless it was scrolled up. */
 static void axyne_terminal_append(HWND output, const char *bytes, size_t length,
                                   AxyneProcessStream stream)
 {
-    int old_length, copied;
-    char *combined;
-    size_t prefix_length = stream == AXYNE_PROCESS_STDERR ? 9 : 0;
-    size_t keep;
+    static const char label[] = "[stderr] ";
+    const size_t label_length = sizeof(label) - 1;
+    const int limit = 1024 * 1024;
+    char *text;
+    size_t i, used = 0, lines = 1;
+    int at_line_start, total, last, first, at_bottom, text_length;
+    DWORD sel_start = 0, sel_end = 0;
     if (output == NULL || bytes == NULL || length == 0) return;
-    old_length = GetWindowTextLengthA(output);
-    if (old_length < 0) old_length = 0;
-    if (length > SIZE_MAX - (size_t)old_length - prefix_length - 1) return;
-    /* One buffer: the existing text is read straight into the front of the
-     * combined text instead of through a second copy of up to 1 MiB. */
-    combined = (char *)malloc((size_t)old_length + prefix_length + length + 1);
-    if (combined == NULL) return;
-    copied = GetWindowTextA(output, combined, old_length + 1);
-    if (copied < 0 || copied > old_length) copied = 0;
-    old_length = copied;
-    if (prefix_length != 0) memcpy(combined + old_length, "[stderr] ", prefix_length);
-    memcpy(combined + old_length + prefix_length, bytes, length);
-    combined[old_length + prefix_length + length] = '\0';
-    keep = strlen(combined);
-    if (keep > 1024 * 1024) {
-        memmove(combined, combined + keep - 1024 * 1024, 1024 * 1024);
-        combined[1024 * 1024] = '\0';
+    for (i = 0; i < length; ++i)
+        if (bytes[i] == '\n') ++lines;
+    if (length > (SIZE_MAX - 1) / 2 || lines > (SIZE_MAX - 2 * length - 1) / (label_length + 1))
+        return;
+    text = (char *)malloc(2 * length + lines * (label_length + 1) + 1);
+    if (text == NULL) return;
+    total = (int)SendMessageA(output, EM_GETLINECOUNT, 0, 0);
+    last = (int)SendMessageA(output, EM_LINEINDEX, (WPARAM)(total - 1), 0);
+    at_line_start = last < 0 || SendMessageA(output, EM_LINELENGTH, (WPARAM)last, 0) == 0;
+    for (i = 0; i < length; ++i) {
+        char ch = bytes[i];
+        if (ch == '\r') continue;
+        if (at_line_start && stream == AXYNE_PROCESS_STDERR && ch != '\n') {
+            memcpy(text + used, label, label_length);
+            used += label_length;
+        }
+        if (ch == '\n') {
+            text[used++] = '\r';
+            text[used++] = '\n';
+            at_line_start = 1;
+        } else {
+            text[used++] = ch;
+            at_line_start = 0;
+        }
     }
-    SetWindowTextA(output, combined);
-    SendMessageA(output, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
-    free(combined);
+    text[used] = '\0';
+    if (used == 0) { free(text); return; }
+
+    first = (int)SendMessageA(output, EM_GETFIRSTVISIBLELINE, 0, 0);
+    at_bottom = first + axyne_output_visible_lines(output) >= total;
+    SendMessageA(output, EM_GETSEL, (WPARAM)&sel_start, (LPARAM)&sel_end);
+    if (!at_bottom) SendMessageA(output, WM_SETREDRAW, FALSE, 0);
+    text_length = GetWindowTextLengthA(output);
+    if (text_length + (int)used > limit) {
+        /* drop whole lines from the front, about a quarter of the limit */
+        int cut_line = (int)SendMessageA(output, EM_LINEFROMCHAR,
+                                         (WPARAM)(text_length + (int)used - limit + limit / 4), 0);
+        int cut = (int)SendMessageA(output, EM_LINEINDEX, (WPARAM)(cut_line + 1), 0);
+        if (cut <= 0) cut = text_length;
+        SendMessageA(output, EM_SETSEL, 0, (LPARAM)cut);
+        SendMessageA(output, EM_REPLACESEL, FALSE, (LPARAM)"");
+        first -= cut_line + 1;
+        sel_start = sel_start > (DWORD)cut ? sel_start - (DWORD)cut : 0;
+        sel_end = sel_end > (DWORD)cut ? sel_end - (DWORD)cut : 0;
+        text_length -= cut;
+    }
+    SendMessageA(output, EM_SETSEL, (WPARAM)text_length, (LPARAM)text_length);
+    SendMessageA(output, EM_REPLACESEL, FALSE, (LPARAM)text);
+    if (at_bottom) {
+        int end = GetWindowTextLengthA(output);
+        SendMessageA(output, EM_SETSEL, (WPARAM)end, (LPARAM)end);
+        SendMessageA(output, EM_SCROLLCARET, 0, 0);
+    } else {
+        int now;
+        SendMessageA(output, EM_SETSEL, (WPARAM)sel_start, (LPARAM)sel_end);
+        now = (int)SendMessageA(output, EM_GETFIRSTVISIBLELINE, 0, 0);
+        if (first < 0) first = 0;
+        SendMessageA(output, EM_LINESCROLL, 0, (LPARAM)(first - now));
+        SendMessageA(output, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(output, NULL, TRUE);
+    }
+    free(text);
 }
 
 /* Bottom panel header actions: every tab shows the same seven buttons; the
@@ -2331,6 +2396,9 @@ static void axyne_create_terminal_controls(HWND window, AxyneWindowState *state,
         WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL |
         WS_VSCROLL, 0, 0, 0, 0, window, (HMENU)AXYNE_TERMINAL_OUTPUT,
         instance, NULL);
+    /* EM_REPLACESEL appends stop at the default 32K limit: lift it. */
+    if (state->terminal_output != NULL)
+        SendMessageA(state->terminal_output, EM_SETLIMITTEXT, 0, 0);
     axyne_theme_editor_scrollbars(state->terminal_output, AXYNE_OUTPUT_BG);
     state->shell_view = axyne_terminal_view_create(window, instance);
     state->shell_views[0] = state->shell_view;
