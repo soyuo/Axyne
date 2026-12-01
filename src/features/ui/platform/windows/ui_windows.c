@@ -190,9 +190,8 @@ static int axyne_sidebar_width(const AxyneWindowState *state)
 
 static int axyne_panel_height(const AxyneWindowState *state)
 {
-    int default_height = state->panel_tab == AXYNE_WIN_PANEL_TERMINAL
-        ? AXYNE_UI_TERMINAL_PANEL : AXYNE_UI_PANEL;
-    int height = state->panel_size > 0 ? state->panel_size : default_height;
+    /* Every tab (terminal included) shares one panel height. */
+    int height = state->panel_size > 0 ? state->panel_size : AXYNE_UI_PANEL;
     if (state->panel_hidden) return 0;
     if (state->panel_collapsed && state->panel_tab == AXYNE_WIN_PANEL_TERMINAL)
         return AXYNE_UI_TERMINAL_HEADER;
@@ -1351,6 +1350,27 @@ static void axyne_terminal_append(HWND output, const char *bytes, size_t length,
     free(combined);
 }
 
+/* Bottom panel header actions: every tab shows the same seven buttons; the
+ * ones the selected tab cannot use are disabled (painted grey).
+ *   start  - starts the shell when none runs (all tabs)
+ *   stop   - shell on the terminal tab, build/run elsewhere
+ *   clear  - output text or terminal screen (not the problems list)
+ *   new session / split / collapse - terminal tab only
+ *   close  - all tabs */
+static void axyne_panel_actions_sync(AxyneWindowState *state)
+{
+    int terminal = state->panel_tab == AXYNE_WIN_PANEL_TERMINAL;
+    int shell_running = axyne_terminal_view_running(state->shell_view);
+    EnableWindow(state->terminal_start, !shell_running);
+    EnableWindow(state->terminal_stop,
+                 terminal ? shell_running : state->action_process != NULL);
+    EnableWindow(state->panel_clear, state->panel_tab != AXYNE_WIN_PANEL_PROBLEMS);
+    EnableWindow(state->terminal_new_session, terminal);
+    EnableWindow(state->terminal_split, terminal);
+    EnableWindow(state->terminal_collapse, terminal);
+    EnableWindow(state->panel_close, TRUE);
+}
+
 void axyne_refresh_action_controls(AxyneWindowState *state)
 {
     AxyneDocument *document;
@@ -1364,9 +1384,7 @@ void axyne_refresh_action_controls(AxyneWindowState *state)
     debugger_active = axyne_debugger_is_active(&state->debugger);
     saved_document = document != NULL && !document->is_untitled &&
         document->path != NULL && !document->is_dirty;
-    EnableWindow(state->terminal_start, !axyne_terminal_view_running(state->shell_view));
-    EnableWindow(state->terminal_stop, state->panel_tab == AXYNE_WIN_PANEL_TERMINAL ?
-        axyne_terminal_view_running(state->shell_view) : terminal_active);
+    axyne_panel_actions_sync(state);
     EnableWindow(state->debug_start,
                  axyne_debugger_can_start(debugger_active, terminal_active,
                                           saved_document));
@@ -9470,41 +9488,35 @@ static void axyne_layout(HWND window, AxyneWindowState *state)
                                  max(0, terminal_bottom - terminal_top), SWP_NOZORDER | SWP_NOACTIVATE);
                 ShowWindow(state->shell_views[i], shown ? SW_SHOW : SW_HIDE);
             }
-            SetWindowPos(state->terminal_new_session, NULL, width - 122, panel_action_top, 24, 22,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
+            {
+                /* One button row for every tab, terminal-sized (24x22):
+                 * start, stop, clear | new, split, collapse | close. */
+                int shown = !state->panel_hidden;
+                HWND actions[7];
+                int a;
+                actions[0] = state->terminal_start;
+                actions[1] = state->terminal_stop;
+                actions[2] = state->panel_clear;
+                actions[3] = state->terminal_new_session;
+                actions[4] = state->terminal_split;
+                actions[5] = state->terminal_collapse;
+                actions[6] = state->panel_close;
+                for (a = 0; a < 7; ++a) {
+                    SetWindowPos(actions[a], NULL, width - 36 - (6 - a) * 30,
+                                 panel_action_top, 24, 22,
+                                 SWP_NOZORDER | SWP_NOACTIVATE);
+                    ShowWindow(actions[a], shown ? SW_SHOW : SW_HIDE);
+                }
+            }
             SetWindowPos(state->terminal_next_session, NULL, width - 168,
                          bottom_top + axyne_panel_height(state) - 32, 110, 18,
                          SWP_NOZORDER | SWP_NOACTIVATE);
-            SetWindowPos(state->terminal_split, NULL, width - 92, panel_action_top, 24, 22,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
-            SetWindowPos(state->terminal_collapse, NULL, width - 62, panel_action_top, 24, 22,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
-            ShowWindow(state->terminal_new_session,
-                       terminal_selected && !state->panel_hidden ? SW_SHOW : SW_HIDE);
             ShowWindow(state->terminal_next_session,
                        terminal_selected && !state->panel_hidden && !state->panel_collapsed ? SW_SHOW : SW_HIDE);
-            ShowWindow(state->terminal_split,
-                       terminal_selected && !state->panel_hidden ? SW_SHOW : SW_HIDE);
-            ShowWindow(state->terminal_collapse,
-                       terminal_selected && !state->panel_hidden ? SW_SHOW : SW_HIDE);
         }
-        SetWindowPos(state->terminal_start, NULL, width - 172, panel_action_top,
-                     52, 22, SWP_NOZORDER | SWP_NOACTIVATE);
-        SetWindowPos(state->terminal_stop, NULL, width - 116, panel_action_top,
-                     48, 22, SWP_NOZORDER | SWP_NOACTIVATE);
-        SetWindowPos(state->panel_clear, NULL, width - 62, panel_action_top,
-                     24, 22, SWP_NOZORDER | SWP_NOACTIVATE);
-        SetWindowPos(state->panel_close, NULL, width - 36, panel_action_top,
-                     24, 22, SWP_NOZORDER | SWP_NOACTIVATE);
-        ShowWindow(state->panel_clear,
-                   state->panel_hidden || terminal_selected ? SW_HIDE : SW_SHOW);
-        ShowWindow(state->panel_close, state->panel_hidden ? SW_HIDE : SW_SHOW);
         ShowWindow(state->terminal_output,
                    output_shown ? SW_SHOW : SW_HIDE);
-        ShowWindow(state->terminal_start,
-                   state->panel_hidden || terminal_selected ? SW_HIDE : SW_SHOW);
-        ShowWindow(state->terminal_stop,
-                   state->panel_hidden || terminal_selected ? SW_HIDE : SW_SHOW);
+        axyne_panel_actions_sync(state);
         ShowWindow(state->debug_start, SW_HIDE);
         ShowWindow(state->debug_pause, SW_HIDE);
         ShowWindow(state->debug_continue, SW_HIDE);
@@ -11350,7 +11362,7 @@ static LRESULT CALLBACK axyne_window_proc(HWND window, UINT message,
             axyne_fill(item->hDC, rect.left, rect.top, rect.right, rect.bottom,
                 item->CtlID == AXYNE_TERMINAL_NEXT_SESSION ? AXYNE_PANEL
                 : (item->itemState & ODS_SELECTED) != 0 ? AXYNE_SELECTION_BG : AXYNE_BUTTON_BG);
-            axyne_text_rect(item->hDC, font, disabled ? AXYNE_MUTED : AXYNE_TEXT,
+            axyne_text_rect(item->hDC, font, disabled ? AXYNE_ICON_OFF : AXYNE_TEXT,
                            rect, label, text_flags);
             if ((item->itemState & ODS_FOCUS) != 0) {
                 InflateRect(&rect, -2, -2);

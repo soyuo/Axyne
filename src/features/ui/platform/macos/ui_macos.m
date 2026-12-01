@@ -1982,6 +1982,26 @@ static BOOL axyne_macos_is_image_path(const char *path)
     [self setNeedsDisplay:YES];
 }
 
+/* Bottom panel header actions: every tab shows the same seven buttons; the
+ * ones the selected tab cannot use are disabled (drawn faded).
+ *   start  - starts the shell when none runs (all tabs)
+ *   stop   - shell on the terminal tab, build/run elsewhere
+ *   clear  - output text or terminal screen (not the problems list)
+ *   new session / split / collapse - terminal tab only
+ *   close  - all tabs */
+- (void)syncPanelActions
+{
+    BOOL terminal = _panelMode == AXYNE_BOTTOM_PANEL_TERMINAL;
+    BOOL shellRunning = [_shellView running];
+    [_terminalStart setEnabled:!shellRunning];
+    [_terminalStop setEnabled:terminal ? shellRunning : _actionProcess != NULL];
+    [_clearOutput setEnabled:_panelMode != AXYNE_BOTTOM_PANEL_PROBLEMS];
+    [_terminalNewSession setEnabled:terminal];
+    [_terminalSplit setEnabled:terminal];
+    [_terminalCollapse setEnabled:terminal];
+    [_closePanel setEnabled:YES];
+}
+
 - (void)refreshActionControls
 {
     [self updateEmptyState];
@@ -1992,8 +2012,7 @@ static BOOL axyne_macos_is_image_path(const char *path)
     BOOL savedDocument = document != NULL && !document->is_untitled &&
         document->path != NULL && !document->is_dirty;
     [self pruneTerminalSessions];
-    [_terminalStart setEnabled:![_shellView running]];
-    [_terminalStop setEnabled:_panelMode == AXYNE_BOTTOM_PANEL_TERMINAL ? [_shellView running] : terminalActive];
+    [self syncPanelActions];
     /* A breakpoint is keyed by path and line, so any source file with a path
      * can carry one, saved or not. */
     BOOL fileDocument = document != NULL && !document->is_image &&
@@ -4007,9 +4026,8 @@ static BOOL axyne_macos_is_image_path(const char *path)
     if (_panelCollapsed && _panelMode == AXYNE_BOTTOM_PANEL_TERMINAL)
         return AXYNE_UI_TERMINAL_HEADER;
     return axyne_layout_clamp_panel(
-        (int)(_panelSize > 0 ? _panelSize :
-            (_panelMode == AXYNE_BOTTOM_PANEL_TERMINAL
-                ? AXYNE_UI_TERMINAL_PANEL : AXYNE_UI_PANEL)),
+        /* Every tab (terminal included) shares one panel height. */
+        (int)(_panelSize > 0 ? _panelSize : AXYNE_UI_PANEL),
         (int)NSHeight([self bounds]), AXYNE_UI_MENU + AXYNE_UI_TOOLBAR + AXYNE_UI_TABS);
 }
 
@@ -6908,17 +6926,11 @@ static BOOL axyne_macos_same_file(const char *a, const char *b)
             [_shellViews[i] setFrame:frame];
             [_shellViews[i] setHidden:!shown];
         }
-        [_terminalNewSession setFrame:NSMakeRect(width - 122, panelActionTop, 24, 24)];
-        [_terminalSplit setFrame:NSMakeRect(width - 92, panelActionTop, 24, 24)];
-        [_terminalCollapse setFrame:NSMakeRect(width - 62, panelActionTop, 24, 24)];
         [_terminalNextSession setFrame:NSMakeRect(width - 168,
             bottomTop + [self panelHeight] - 34, 110, 18)];
         [_terminalNextSession setFont:[NSFont systemFontOfSize:10]];
         [_terminalNextSession setAlignment:NSTextAlignmentRight];
-        [_terminalNewSession setHidden:!terminal || _panelHidden];
         [_terminalNextSession setHidden:!terminal || _panelHidden || _panelCollapsed];
-        [_terminalSplit setHidden:!terminal || _panelHidden];
-        [_terminalCollapse setHidden:!terminal || _panelHidden];
     }
     [_problemsView setFrame:NSMakeRect([self sidebarWidth],
         bottomTop + panelHeaderHeight,
@@ -6947,10 +6959,15 @@ static BOOL axyne_macos_same_file(const char *a, const char *b)
             tabX += tabWidth + tabGap;
         }
     }
-    [_terminalStart setFrame:NSMakeRect(width - 132, panelActionTop, 28, 28)];
-    [_terminalStop setFrame:NSMakeRect(width - 100, panelActionTop, 28, 28)];
-    [_clearOutput setFrame:NSMakeRect(width - 68, panelActionTop, 28, 28)];
-    [_closePanel setFrame:NSMakeRect(width - 36, panelActionTop, 28, 28)];
+    {
+        /* One button row for every tab, terminal-sized (24x24):
+         * start, stop, clear | new, split, collapse | close. */
+        NSArray *actions = @[_terminalStart, _terminalStop, _clearOutput,
+            _terminalNewSession, _terminalSplit, _terminalCollapse, _closePanel];
+        for (NSUInteger a = 0; a < [actions count]; ++a)
+            [[actions objectAtIndex:a] setFrame:NSMakeRect(
+                width - 36 - (CGFloat)(6 - a) * 30, panelActionTop, 24, 24)];
+    }
     CGFloat x = 8;
     size_t icon = 0;
     for (NSButton *button in @[_newButton, _openButton, _saveButton, _undoButton, _redoButton]) {
@@ -6987,10 +7004,11 @@ static BOOL axyne_macos_same_file(const char *a, const char *b)
     }
     /* A hidden bottom panel takes every panel control with it; the per-mode
      * visibility set above still applies when it is shown. */
-    [_terminalStart setHidden:_panelHidden || terminal];
-    [_terminalStop setHidden:_panelHidden || terminal];
-    [_clearOutput setHidden:_panelHidden || terminal];
-    [_closePanel setHidden:_panelHidden];
+    for (NSButton *button in @[_terminalStart, _terminalStop, _clearOutput,
+                               _terminalNewSession, _terminalSplit,
+                               _terminalCollapse, _closePanel])
+        [button setHidden:_panelHidden];
+    [self syncPanelActions];
     for (NSInteger tab = 0; tab < AXYNE_BOTTOM_PANEL_TAB_COUNT; ++tab)
         [[self bottomPanelTabButton:(AxyneBottomPanelTab)tab] setHidden:_panelHidden ||
             ![self bottomPanelTabVisible:(AxyneBottomPanelTab)tab]];
@@ -7011,8 +7029,7 @@ static BOOL axyne_macos_same_file(const char *a, const char *b)
         if (_panelHidden || ownedTab || selectedTab == AXYNE_BOTTOM_PANEL_DEBUG_CONSOLE) {
             [_terminalScroll setHidden:YES];
             for (NSInteger i = 0; i < _shellCount; ++i) [_shellViews[i] setHidden:YES];
-            [_terminalNewSession setHidden:YES]; [_terminalNextSession setHidden:YES];
-            [_terminalSplit setHidden:YES];
+            [_terminalNextSession setHidden:YES];
             [_problemsView setHidden:YES];
         }
     }
