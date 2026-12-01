@@ -6938,21 +6938,15 @@ static BOOL axyne_macos_same_file(const char *a, const char *b)
         MAX(0, [self panelHeight] - panelHeaderHeight))];
     [_problemsView setHidden:_panelMode != AXYNE_BOTTOM_PANEL_PROBLEMS];
     {
-        /* Tab strip uses the tight output spacing or the wider terminal
-         * spacing from the corresponding Figma frame. */
+        /* Every tab (terminal included) uses the output tab text and
+         * spacing from the Figma frame. */
         CGFloat tabX = [self sidebarWidth] + 8;
-        CGFloat tabGap = _panelMode == AXYNE_BOTTOM_PANEL_TERMINAL ? 24 : 2;
+        CGFloat tabGap = 2;
         for (NSInteger tab = 0; tab < AXYNE_BOTTOM_PANEL_TAB_COUNT; ++tab) {
             NSButton *button = [self bottomPanelTabButton:(AxyneBottomPanelTab)tab];
             CGFloat tabWidth;
             if (![self bottomPanelTabVisible:(AxyneBottomPanelTab)tab]) continue;
-            if (_panelMode == AXYNE_BOTTOM_PANEL_TERMINAL) {
-                [button setFont:tab == AXYNE_BOTTOM_PANEL_TERMINAL
-                    ? [NSFont boldSystemFontOfSize:13]
-                    : [NSFont systemFontOfSize:13]];
-            } else {
-                [button setFont:[NSFont systemFontOfSize:11]];
-            }
+            [button setFont:[NSFont systemFontOfSize:11]];
             tabWidth = [self bottomPanelTabWidth:(AxyneBottomPanelTab)tab];
             [button setFrame:NSMakeRect(tabX, bottomTop, tabWidth,
                 panelHeaderHeight)];
@@ -7236,7 +7230,7 @@ static BOOL axyne_macos_same_file(const char *a, const char *b)
             if ([self bottomPanelTabVisible:(AxyneBottomPanelTab)tab])
                 lastTab = [self bottomPanelTabButton:(AxyneBottomPanelTab)tab];
         [axyne_preference_color(reference ? 0xa66bf0 : _preferences.theme.accent) setFill];
-        CGFloat indicatorHeight = _panelMode == AXYNE_BOTTOM_PANEL_TERMINAL ? 2 : 3;
+        CGFloat indicatorHeight = 3;
         if (selected != nil)
             NSRectFill(NSMakeRect(NSMinX([selected frame]),
                 bottomTop + panelHeaderHeight - indicatorHeight,

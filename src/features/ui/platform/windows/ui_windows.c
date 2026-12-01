@@ -5934,22 +5934,22 @@ static int axyne_panel_header_height(const AxyneWindowState *state)
         ? AXYNE_UI_TERMINAL_HEADER : AXYNE_UI_PANEL_HEADER;
 }
 
+/* Every tab (terminal included) uses the output/problems tab text. */
 static HFONT axyne_panel_tab_font(const AxyneWindowState *state, int index)
 {
-    if (state->panel_tab != AXYNE_WIN_PANEL_TERMINAL) return state->font_small;
-    return index == AXYNE_WIN_PANEL_TERMINAL
-        ? state->font_glyph13_bold : state->font_glyph13;
+    (void)index;
+    return state->font_small;
 }
 
-/* Figma panel tabs: items start 8px past the explorer column. Output/problem
- * tabs use 11px text and 2px gaps; terminal uses 13px text and 24px gaps.
+/* Figma panel tabs: items start 8px past the explorer column, with 11px
+ * text and 2px gaps on every tab.
  * Paint and hit-test share these bounds. Disabled tabs take no room. */
 static RECT axyne_panel_tab_rect(AxyneWindowState *state, int index,
                                  int panel_top)
 {
     RECT rect = {0, panel_top, 0, panel_top + axyne_panel_header_height(state)};
     int x = axyne_sidebar_width(state) + 8;
-    int gap = state->panel_tab == AXYNE_WIN_PANEL_TERMINAL ? 24 : 2;
+    int gap = 2;
     int i;
     for (i = 0; i <= index && i < AXYNE_WIN_PANEL_COUNT; ++i) {
         int width;
@@ -10430,7 +10430,7 @@ static void axyne_paint_shell(HWND window, AxyneWindowState *state)
                            selected && !AXYNE_REFERENCE ? AXYNE_TEXT : AXYNE_MUTED,
                            label, axyne_panel_tab_label(state, i), DT_LEFT);
             if (selected) {
-                int indicator_height = state->panel_tab == AXYNE_WIN_PANEL_TERMINAL ? 2 : 3;
+                int indicator_height = 3;
                 axyne_fill(dc, rect.left, rect.bottom - indicator_height,
                            rect.right, rect.bottom, AXYNE_INDICATOR);
             }
@@ -11241,7 +11241,6 @@ static LRESULT CALLBACK axyne_window_proc(HWND window, UINT message,
         state->font_tiny = axyne_make_ui_font(-10, FW_NORMAL);
         state->font_bold = axyne_make_ui_font(-11, FW_BOLD);
         state->font_glyph13 = axyne_make_ui_font(-13, FW_NORMAL);
-        state->font_glyph13_bold = axyne_make_ui_font(-13, FW_BOLD);
         state->font_glyph14 = axyne_make_ui_font(-14, FW_NORMAL);
         state->font_dot = axyne_make_ui_font(-7, FW_NORMAL);
         state->font_output = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE,
@@ -12213,7 +12212,6 @@ static LRESULT CALLBACK axyne_window_proc(HWND window, UINT message,
             if (state->font_tiny != NULL) DeleteObject(state->font_tiny);
             if (state->font_bold != NULL) DeleteObject(state->font_bold);
             if (state->font_glyph13 != NULL) DeleteObject(state->font_glyph13);
-            if (state->font_glyph13_bold != NULL) DeleteObject(state->font_glyph13_bold);
             free(state->completion_shown_list);
             state->completion_shown_list = NULL;
             free(state->completion_items);
