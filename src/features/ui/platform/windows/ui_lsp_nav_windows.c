@@ -195,6 +195,15 @@ static int axyne_win_lsp_document_supported(const AxyneDocument *document)
         axyne_syntax_completes(axyne_syntax_for_path(document->path));
 }
 
+int axyne_win_lsp_handles_completion(AxyneWindowState *state)
+{
+    AxyneDocument *document;
+    if (state == NULL || state->lsp == NULL || state->lsp_nav_ui == NULL) return 0;
+    document = axyne_win_active_document(state);
+    return axyne_win_lsp_document_supported(document) &&
+        state->lsp_language == axyne_language_for_path(document->path);
+}
+
 static void axyne_win_lsp_clear_request_paths(struct AxyneWinLspNavUi *ui)
 {
     if (ui == NULL) return;
@@ -504,9 +513,9 @@ static void axyne_win_lsp_present(AxyneWindowState *state)
         const AxyneWinLspItem *item = &ui->items[i];
         const char *key = item->filter_text != NULL ? item->filter_text : item->label;
         int score = axyne_win_lsp_fuzzy_score(prefix, prefix_length, key);
-        /* An item that already equals the typed word has nothing to add. */
-        if (score < 0 || (prefix_length > 0 && strlen(item->label) == prefix_length &&
-                          _stricmp(item->label, prefix) == 0 && !item->has_edit))
+        /* An item equal to the typed word stays (it ranks first): its type and
+         * docs are still worth showing until "(" or another key ends the word. */
+        if (score < 0)
             continue;
         ranked[matches].index = i;
         ranked[matches].score = score;

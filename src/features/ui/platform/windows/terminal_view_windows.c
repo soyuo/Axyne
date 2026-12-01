@@ -10,7 +10,7 @@ typedef struct TerminalView {
     LONG generation;
     volatile LONG pending;
     HFONT fonts[8];
-    int width, height, first, last;
+    int width, height, text_height, first, last;
     uint32_t foreground, background;
     wchar_t high_surrogate;
 } TerminalView;
@@ -61,7 +61,7 @@ static void unicode(TerminalView *v,wchar_t ch,unsigned mods) {
 }
 static LRESULT CALLBACK proc(HWND w,UINT message,WPARAM wp,LPARAM lp) {
     TerminalView *v=view(w);
-    if(message==WM_NCCREATE) {v=calloc(1,sizeof *v);if(!v)return FALSE;v->window=w;v->generation=InterlockedIncrement(&next_generation);v->first=v->last=-1;v->width=8;v->height=16;
+    if(message==WM_NCCREATE) {v=calloc(1,sizeof *v);if(!v)return FALSE;v->window=w;v->generation=InterlockedIncrement(&next_generation);v->first=v->last=-1;v->width=8;v->height=16;v->text_height=16;
         if(axyne_terminal_create(24,80,2000,&v->terminal,NULL)!=AXYNE_STATUS_OK){free(v);return FALSE;}SetWindowLongPtrW(w,GWLP_USERDATA,(LONG_PTR)v);return TRUE;}
     if(!v)return DefWindowProcW(w,message,wp,lp);
     switch(message) {
@@ -90,17 +90,34 @@ static LRESULT CALLBACK proc(HWND w,UINT message,WPARAM wp,LPARAM lp) {
     case WM_CHAR:case WM_SYSCHAR:if(wp>=32) {unsigned mods=message==WM_SYSCHAR&&!(GetKeyState(VK_RMENU)&0x8000)?AXYNE_TERMINAL_ALT:0;unicode(v,(wchar_t)wp,mods);}return 0;
     case WM_UNICHAR:if(wp==UNICODE_NOCHAR)return TRUE;axyne_terminal_unichar(v->terminal,(uint32_t)wp,0,NULL);return 0;
     case WM_IME_COMPOSITION:if(lp&GCS_RESULTSTR){HIMC imc=ImmGetContext(w);LONG bytes=ImmGetCompositionStringW(imc,GCS_RESULTSTR,NULL,0);wchar_t *text=bytes>0?malloc((size_t)bytes):NULL;if(text){ImmGetCompositionStringW(imc,GCS_RESULTSTR,text,(DWORD)bytes);for(LONG i=0;i<bytes/(LONG)sizeof(wchar_t);++i)unicode(v,text[i],0);free(text);}ImmReleaseContext(w,imc);return 0;}break;
+    case WM_ERASEBKGND:return 1; /* WM_PAINT fills every pixel (no flash) */
     case WM_PAINT: {
-        PAINTSTRUCT paint;HDC dc=BeginPaint(w,&paint);RECT bounds;GetClientRect(w,&bounds);HBRUSH base=CreateSolidBrush(color(v->background));FillRect(dc,&bounds,base);DeleteObject(base);
+        /* Paint into an off-screen bitmap and copy it once, so typing never
+         * shows the cleared background between frames. The selection covers
+         * the glyph band (font height), not the extra row spacing, and the
+         * text sits centred in that band. */
+        PAINTSTRUCT paint;HDC screen=BeginPaint(w,&paint);RECT bounds;GetClientRect(w,&bounds);
+        HDC dc=CreateCompatibleDC(screen);HBITMAP bitmap=CreateCompatibleBitmap(screen,max(1,bounds.right),max(1,bounds.bottom));HGDIOBJ old_bitmap=SelectObject(dc,bitmap);
+        HBRUSH base=CreateSolidBrush(color(v->background));FillRect(dc,&bounds,base);DeleteObject(base);
+        int pad=max(0,(v->height-v->text_height)/2);
         AxyneTerminalSnapshot s={0};if(axyne_terminal_snapshot(v->terminal,&s,NULL)==AXYNE_STATUS_OK){int first=min(v->first,v->last),last=max(v->first,v->last);
+            HBRUSH highlight=CreateSolidBrush(GetSysColor(COLOR_HIGHLIGHT));SetBkMode(dc,TRANSPARENT);
             for(int r=0;r<s.rows;++r)for(int c=0;c<s.columns;++c){int index=r*s.columns+c;AxyneTerminalCell *cell=&s.cells[index];if(!cell->width)continue;
                 uint32_t fg=cell->foreground,bg=cell->background;if(cell->attributes&AXYNE_TERMINAL_REVERSE){uint32_t temp=fg;fg=bg;bg=temp;}
-                int selected=first>=0&&index>=first&&index<=last;SetTextColor(dc,selected?GetSysColor(COLOR_HIGHLIGHTTEXT):color(fg));SetBkColor(dc,selected?GetSysColor(COLOR_HIGHLIGHT):color(bg));
-                unsigned font=(cell->attributes&AXYNE_TERMINAL_BOLD?1:0)|(cell->attributes&AXYNE_TERMINAL_ITALIC?2:0)|(cell->attributes&AXYNE_TERMINAL_UNDERLINE?4:0);HGDIOBJ old=SelectObject(dc,v->fonts[font]);wchar_t text[12];int n=cell_text(cell,text);RECT rect={18+c*v->width,14+r*v->height,18+(c+cell->width)*v->width,14+(r+1)*v->height};ExtTextOutW(dc,rect.left,rect.top,ETO_OPAQUE|ETO_CLIPPED,&rect,text,(UINT)n,NULL);SelectObject(dc,old);
+                int selected=first>=0&&index>=first&&index<=last;
+                RECT rect={18+c*v->width,14+r*v->height,18+(c+cell->width)*v->width,14+(r+1)*v->height};
+                if(bg!=v->background){HBRUSH cell_brush=CreateSolidBrush(color(bg));FillRect(dc,&rect,cell_brush);DeleteObject(cell_brush);}
+                RECT band={rect.left,rect.top+pad,rect.right,rect.top+pad+v->text_height};
+                if(selected)FillRect(dc,&band,highlight);
+                SetTextColor(dc,selected?GetSysColor(COLOR_HIGHLIGHTTEXT):color(fg));
+                unsigned font=(cell->attributes&AXYNE_TERMINAL_BOLD?1:0)|(cell->attributes&AXYNE_TERMINAL_ITALIC?2:0)|(cell->attributes&AXYNE_TERMINAL_UNDERLINE?4:0);HGDIOBJ old=SelectObject(dc,v->fonts[font]);wchar_t text[12];int n=cell_text(cell,text);ExtTextOutW(dc,band.left,band.top,ETO_CLIPPED,&rect,text,(UINT)n,NULL);SelectObject(dc,old);
             }
-            if(s.cursor_visible&&GetFocus()==w){RECT cursor={18+s.cursor_column*v->width,14+(s.cursor_row+1)*v->height-2,18+(s.cursor_column+1)*v->width,14+(s.cursor_row+1)*v->height};HBRUSH b=CreateSolidBrush(color(v->foreground));FillRect(dc,&cursor,b);DeleteObject(b);}
-            HIMC imc=ImmGetContext(w);COMPOSITIONFORM form={0};form.dwStyle=CFS_POINT;form.ptCurrentPos.x=18+s.cursor_column*v->width;form.ptCurrentPos.y=14+s.cursor_row*v->height;ImmSetCompositionWindow(imc,&form);ImmReleaseContext(w,imc);
+            DeleteObject(highlight);
+            if(s.cursor_visible&&GetFocus()==w){int bottom=14+s.cursor_row*v->height+pad+v->text_height;RECT cursor={18+s.cursor_column*v->width,bottom-2,18+(s.cursor_column+1)*v->width,bottom};HBRUSH b=CreateSolidBrush(color(v->foreground));FillRect(dc,&cursor,b);DeleteObject(b);}
+            HIMC imc=ImmGetContext(w);COMPOSITIONFORM form={0};form.dwStyle=CFS_POINT;form.ptCurrentPos.x=18+s.cursor_column*v->width;form.ptCurrentPos.y=14+s.cursor_row*v->height+pad;ImmSetCompositionWindow(imc,&form);ImmReleaseContext(w,imc);
             axyne_terminal_snapshot_free(&s);}
+        BitBlt(screen,paint.rcPaint.left,paint.rcPaint.top,paint.rcPaint.right-paint.rcPaint.left,paint.rcPaint.bottom-paint.rcPaint.top,dc,paint.rcPaint.left,paint.rcPaint.top,SRCCOPY);
+        SelectObject(dc,old_bitmap);DeleteObject(bitmap);DeleteDC(dc);
         EndPaint(w,&paint);return 0;
     }
     case WM_NCDESTROY:InterlockedExchangePointer((PVOID volatile *)&v->window,NULL);axyne_terminal_release(v->terminal);for(int i=0;i<8;++i)if(v->fonts[i])DeleteObject(v->fonts[i]);SetWindowLongPtrW(w,GWLP_USERDATA,0);free(v);return DefWindowProcW(w,message,wp,lp);
@@ -117,4 +134,4 @@ void axyne_terminal_view_stop(HWND w){TerminalView *v=view(w);if(v)axyne_termina
 void axyne_terminal_view_clear(HWND w){TerminalView *v=view(w);if(!v)return;v->first=v->last=-1;axyne_terminal_clear(v->terminal);InvalidateRect(w,NULL,FALSE);}
 int axyne_terminal_view_running(HWND w){TerminalView *v=view(w);return v&&axyne_terminal_running(v->terminal);}
 AxyneTerminal *axyne_terminal_view_model(HWND w){TerminalView *v=view(w);return v?v->terminal:NULL;}
-void axyne_terminal_view_theme(HWND w,HFONT font,uint32_t fg,uint32_t bg){TerminalView *v=view(w);if(!v)return;LOGFONTW lf={0};GetObjectW(font,sizeof lf,&lf);for(int i=0;i<8;++i){if(v->fonts[i])DeleteObject(v->fonts[i]);lf.lfWeight=i&1?FW_BOLD:FW_NORMAL;lf.lfItalic=(BYTE)((i&2)!=0);lf.lfUnderline=(BYTE)((i&4)!=0);v->fonts[i]=CreateFontIndirectW(&lf);}HDC dc=GetDC(w);HGDIOBJ old=SelectObject(dc,v->fonts[0]);TEXTMETRICW metrics;GetTextMetricsW(dc,&metrics);v->width=max(1,metrics.tmAveCharWidth);v->height=max(1,metrics.tmHeight+7);SelectObject(dc,old);ReleaseDC(w,dc);v->foreground=fg;v->background=bg;axyne_terminal_set_colors(v->terminal,fg,bg);resize(w,v);InvalidateRect(w,NULL,FALSE);}
+void axyne_terminal_view_theme(HWND w,HFONT font,uint32_t fg,uint32_t bg){TerminalView *v=view(w);if(!v)return;LOGFONTW lf={0};GetObjectW(font,sizeof lf,&lf);for(int i=0;i<8;++i){if(v->fonts[i])DeleteObject(v->fonts[i]);lf.lfWeight=i&1?FW_BOLD:FW_NORMAL;lf.lfItalic=(BYTE)((i&2)!=0);lf.lfUnderline=(BYTE)((i&4)!=0);v->fonts[i]=CreateFontIndirectW(&lf);}HDC dc=GetDC(w);HGDIOBJ old=SelectObject(dc,v->fonts[0]);TEXTMETRICW metrics;GetTextMetricsW(dc,&metrics);SIZE advance={0};GetTextExtentPoint32W(dc,L"0",1,&advance);v->width=max(1,advance.cx>0?(int)advance.cx:(int)metrics.tmAveCharWidth);v->text_height=max(1,metrics.tmHeight);v->height=max(1,metrics.tmHeight+7);SelectObject(dc,old);ReleaseDC(w,dc);v->foreground=fg;v->background=bg;axyne_terminal_set_colors(v->terminal,fg,bg);resize(w,v);InvalidateRect(w,NULL,FALSE);}

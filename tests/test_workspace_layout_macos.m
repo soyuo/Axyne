@@ -241,18 +241,29 @@ int main(void)
         CHECK(class_getInstanceVariable([view class], "_terminalSend") == NULL);
         CHECK([shell acceptsFirstResponder] && [shell running]);
         CHECK(NSEqualRects([shell frame], [output frame]));
-        CHECK(AXYNE_UI_TERMINAL_PANEL == 375);
+        /* The terminal tab keeps the same panel height as the other tabs. */
         CHECK(AXYNE_UI_TERMINAL_HEADER == AXYNE_UI_PANEL_HEADER);
         CHECK(NSMinY([shell frame]) ==
-            842 - AXYNE_UI_STATUS - AXYNE_UI_TERMINAL_PANEL + AXYNE_UI_TERMINAL_HEADER);
+            842 - AXYNE_UI_STATUS - AXYNE_UI_PANEL + AXYNE_UI_TERMINAL_HEADER);
         CHECK(NSHeight([shell frame]) ==
-            AXYNE_UI_TERMINAL_PANEL - AXYNE_UI_TERMINAL_HEADER);
+            AXYNE_UI_PANEL - AXYNE_UI_TERMINAL_HEADER);
+        /* All seven header actions show on every tab; the terminal-only
+         * ones are enabled here and disabled on the problems tab below. */
+        for (NSString *name in @[@"_terminalNewSession", @"_terminalSplit",
+                                 @"_terminalCollapse", @"_clearOutput", @"_closePanel"]) {
+            NSButton *action = field(view, [name UTF8String]);
+            CHECK(![action isHidden] && [action isEnabled]);
+        }
         [field(view, "_problemsTab") performClick:nil];
         [view layoutSubtreeIfNeeded];
         NSView *problemsView = field(view, "_problemsView");
         CHECK(problemsView != nil);
         CHECK([output isHidden] && ![problemsView isHidden]);
         CHECK([shell isHidden] && [shell running]);
+        CHECK(![field(view, "_terminalSplit") isHidden]);
+        CHECK(![field(view, "_terminalSplit") isEnabled]);
+        CHECK(![field(view, "_clearOutput") isEnabled]);
+        CHECK([field(view, "_closePanel") isEnabled]);
         {
             /* The list fills the panel below its Figma-sized tab header. */
             NSRect list = [problemsView frame];

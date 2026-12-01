@@ -190,9 +190,8 @@ static int axyne_sidebar_width(const AxyneWindowState *state)
 
 static int axyne_panel_height(const AxyneWindowState *state)
 {
-    int default_height = state->panel_tab == AXYNE_WIN_PANEL_TERMINAL
-        ? AXYNE_UI_TERMINAL_PANEL : AXYNE_UI_PANEL;
-    int height = state->panel_size > 0 ? state->panel_size : default_height;
+    /* Every tab (terminal included) shares one panel height. */
+    int height = state->panel_size > 0 ? state->panel_size : AXYNE_UI_PANEL;
     if (state->panel_hidden) return 0;
     if (state->panel_collapsed && state->panel_tab == AXYNE_WIN_PANEL_TERMINAL)
         return AXYNE_UI_TERMINAL_HEADER;
@@ -811,6 +810,10 @@ static void axyne_show_completion(AxyneWindowState *state)
             SendMessageA(state->editor, SCI_AUTOCCANCEL, 0, 0);
         return;
     }
+    /* The language server's list owns this document: showing the word list
+     * first and then swapping in the server's list made the popup flash on
+     * every keystroke. */
+    if (axyne_win_lsp_handles_completion(state)) return;
     length = SendMessageA(state->editor, SCI_GETLENGTH, 0, 0);
     caret = SendMessageA(state->editor, SCI_GETCURRENTPOS, 0, 0);
     list = NULL;
@@ -851,60 +854,425 @@ int axyne_win_completion_blocked(AxyneWindowState *state)
                                    (WPARAM)(caret - 1), 0));
 }
 
-typedef struct AxyneCompletionPopupSearch {
-    HWND found;
-} AxyneCompletionPopupSearch;
+/* Completion list. Scintilla keeps the list logic (keys, narrowing, picking,
+ * SCN_AUTOC* notifications) but its own popup is recreated on every
+ * SCI_AUTOCSHOW, which flashes, and draws a native scrollbar. Its popup is
+ * therefore cloaked and parked off screen as it is created, and Axyne shows
+ * one persistent popup of its own that mirrors the hidden list box (count,
+ * top row, selection) and is drawn like the palette. */
+enum { AXYNE_COMPLETION_ROW = 22, AXYNE_COMPLETION_PAD = 4, AXYNE_COMPLETION_TEXT_X = 8,
+       AXYNE_COMPLETION_MAX_ROWS = 8, AXYNE_COMPLETION_TIMER = 1 };
 
-static BOOL CALLBACK axyne_find_completion_popup(HWND window, LPARAM l_param)
+static void axyne_fill(HDC dc, int left, int top, int right, int bottom, COLORREF color);
+static void axyne_text_rect(HDC dc, HFONT font, COLORREF color, RECT rect,
+                            const wchar_t *value, UINT alignment);
+static COLORREF axyne_pal_color(unsigned int rgb);
+static void axyne_pal_round_fill(HDC dc, RECT rect, int radius, COLORREF color);
+static wchar_t *axyne_wide_n(const char *utf8, size_t length);
+static void axyne_completion_detail_hide(AxyneWindowState *state);
+
+typedef HRESULT (WINAPI *AxyneDwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
+static AxyneDwmSetWindowAttribute axyne_dwm_set_attribute;
+static HWND axyne_completion_scintilla_popup; /* Scintilla's hidden ListBoxX */
+static HHOOK axyne_completion_hook;
+static int axyne_completion_in_show;
+static AxyneWindowState *axyne_completion_owner;
+
+static void axyne_completion_no_transitions(HWND window, int cloak)
 {
-    char name[16];
-    if (IsWindowVisible(window) && GetClassNameA(window, name, sizeof(name)) > 0 &&
-        strcmp(name, "ListBoxX") == 0) {
-        ((AxyneCompletionPopupSearch *)l_param)->found = window;
-        return FALSE;
-    }
-    return TRUE;
+    BOOL on = TRUE;
+    if (axyne_dwm_set_attribute == NULL || window == NULL) return;
+    axyne_dwm_set_attribute(window, 3 /* DWMWA_TRANSITIONS_FORCEDISABLED */, &on, sizeof(on));
+    if (cloak) axyne_dwm_set_attribute(window, 13 /* DWMWA_CLOAK */, &on, sizeof(on));
 }
 
-/* Scintilla only keeps its list on the monitor; move it so it never leaves
- * the Axyne window: shift it left at the right edge and flip it above the
- * caret line at the bottom edge. */
-static void axyne_fit_completion_popup(AxyneWindowState *state)
+static void axyne_completion_list_hide(AxyneWindowState *state)
 {
-    AxyneCompletionPopupSearch search = { NULL };
-    RECT bounds, popup;
-    POINT caret_point;
-    LRESULT caret, line_height;
-    int width, height, x, y;
-    if (SendMessageA(state->editor, SCI_AUTOCACTIVE, 0, 0) == 0) return;
-    EnumThreadWindows(GetCurrentThreadId(), axyne_find_completion_popup,
-                      (LPARAM)&search);
-    if (search.found == NULL || !GetWindowRect(search.found, &popup) ||
-        !GetClientRect(state->main_window, &bounds))
+    if (state == NULL) return;
+    if (state->completion_list != NULL && IsWindowVisible(state->completion_list)) {
+        KillTimer(state->completion_list, AXYNE_COMPLETION_TIMER);
+        ShowWindow(state->completion_list, SW_HIDE);
+    }
+    axyne_completion_detail_hide(state);
+}
+
+static LRESULT CALLBACK axyne_completion_cbt_hook(int code, WPARAM w_param, LPARAM l_param)
+{
+    if (code == HCBT_CREATEWND || code == HCBT_DESTROYWND) {
+        char name[16];
+        HWND window = (HWND)w_param;
+        if (GetClassNameA(window, name, sizeof(name)) > 0 && strcmp(name, "ListBoxX") == 0) {
+            if (code == HCBT_CREATEWND) {
+                axyne_completion_no_transitions(window, 1);
+                axyne_completion_scintilla_popup = window;
+            } else if (window == axyne_completion_scintilla_popup) {
+                axyne_completion_scintilla_popup = NULL;
+                if (!axyne_completion_in_show)
+                    axyne_completion_list_hide(axyne_completion_owner);
+            }
+        }
+    }
+    return CallNextHookEx(NULL, code, w_param, l_param);
+}
+
+static HWND axyne_completion_listbox(void)
+{
+    return axyne_completion_scintilla_popup == NULL ? NULL
+        : FindWindowExW(axyne_completion_scintilla_popup, NULL, L"ListBox", NULL);
+}
+
+/* Splits the list given to Scintilla into display texts, cut at the type
+ * separator the same way Scintilla shows them. */
+static void axyne_completion_items_set(AxyneWindowState *state, const char *list, char separator)
+{
+    char type_separator = (char)SendMessageA(state->editor, SCI_AUTOCGETTYPESEPARATOR, 0, 0);
+    size_t count = 1, n = 0;
+    char *copy, *p;
+    const char **items;
+    free(state->completion_items);
+    free((void *)state->completion_item_text);
+    state->completion_items = NULL;
+    state->completion_item_text = NULL;
+    state->completion_item_count = 0;
+    copy = _strdup(list);
+    if (copy == NULL) return;
+    for (p = copy; *p != '\0'; ++p)
+        if (*p == separator) ++count;
+    items = (const char **)malloc(count * sizeof(*items));
+    if (items == NULL) { free(copy); return; }
+    p = copy;
+    for (;;) {
+        char *end = strchr(p, separator), *type;
+        if (end != NULL) *end = '\0';
+        if (type_separator != '\0' && (type = strchr(p, type_separator)) != NULL) *type = '\0';
+        items[n++] = p;
+        if (end == NULL) break;
+        p = end + 1;
+    }
+    state->completion_items = copy;
+    state->completion_item_text = items;
+    state->completion_item_count = n;
+}
+
+static int axyne_completion_list_metrics(AxyneWindowState *state, int *count, int *top,
+                                         int *selection, int *rows)
+{
+    HWND list_box = axyne_completion_listbox();
+    int n;
+    if (list_box == NULL || state->completion_item_text == NULL) return 0;
+    n = (int)SendMessageW(list_box, LB_GETCOUNT, 0, 0);
+    if (n > (int)state->completion_item_count) n = (int)state->completion_item_count;
+    if (n <= 0) return 0;
+    *count = n;
+    *rows = state->completion_list_rows < n ? state->completion_list_rows : n;
+    if (*rows < 1) *rows = 1;
+    *selection = (int)SendMessageW(list_box, LB_GETCURSEL, 0, 0);
+    *top = (int)SendMessageW(list_box, LB_GETTOPINDEX, 0, 0);
+    if (*top > n - *rows) *top = n - *rows;
+    if (*top < 0) *top = 0;
+    return 1;
+}
+
+static void axyne_completion_list_paint(HWND window, AxyneWindowState *state)
+{
+    PAINTSTRUCT paint;
+    HDC target = BeginPaint(window, &paint);
+    RECT client;
+    HDC dc;
+    HBITMAP bitmap, old_bitmap;
+    int width, height, count, top, selection, rows, i;
+    size_t prefix = 0;
+    LRESULT caret;
+    GetClientRect(window, &client);
+    width = client.right > 0 ? client.right : 1;
+    height = client.bottom > 0 ? client.bottom : 1;
+    dc = CreateCompatibleDC(target);
+    bitmap = dc != NULL ? CreateCompatibleBitmap(target, width, height) : NULL;
+    if (bitmap == NULL) {
+        if (dc != NULL) DeleteDC(dc);
+        EndPaint(window, &paint);
         return;
+    }
+    old_bitmap = (HBITMAP)SelectObject(dc, bitmap);
+    axyne_fill(dc, 0, 0, width, height, axyne_win_color(AXYNE_WIN_COLOR_PANEL));
+    {
+        HBRUSH edge = CreateSolidBrush(axyne_win_color(AXYNE_WIN_COLOR_BORDER));
+        FrameRect(dc, &client, edge);
+        DeleteObject(edge);
+    }
+    caret = SendMessageA(state->editor, SCI_GETCURRENTPOS, 0, 0);
+    if (caret > state->completion_shown_start)
+        prefix = (size_t)(caret - state->completion_shown_start);
+    if (axyne_completion_list_metrics(state, &count, &top, &selection, &rows)) {
+        HFONT font = state->completion_list_font != NULL ? state->completion_list_font
+                                                         : state->ui_font;
+        int scroll = count > rows;
+        int rows_top = 1 + AXYNE_COMPLETION_PAD;
+        state->completion_list_drawn[0] = count;
+        state->completion_list_drawn[1] = top;
+        state->completion_list_drawn[2] = selection;
+        for (i = 0; i < rows && top + i < count; ++i) {
+            const char *item = state->completion_item_text[top + i];
+            size_t length = strlen(item);
+            RECT row = {1 + AXYNE_COMPLETION_PAD, rows_top + i * AXYNE_COMPLETION_ROW,
+                        width - 1 - AXYNE_COMPLETION_PAD - (scroll ? 6 : 0),
+                        rows_top + (i + 1) * AXYNE_COMPLETION_ROW - 1};
+            RECT area = {row.left + AXYNE_COMPLETION_TEXT_X, row.top, row.right - 6, row.bottom};
+            wchar_t *text = axyne_wide(item);
+            int head_chars = 0;
+            if (top + i == selection)
+                axyne_pal_round_fill(dc, row, 4, axyne_pal_color(0x3b2d55));
+            /* the part already typed is shown in the accent colour */
+            if (prefix > 0 && prefix <= length) {
+                const char *typed = (const char *)SendMessageA(state->editor, SCI_GETRANGEPOINTER,
+                    (WPARAM)state->completion_shown_start, (LPARAM)prefix);
+                if (typed != NULL && _strnicmp(item, typed, prefix) == 0) {
+                    wchar_t *head = axyne_wide_n(item, prefix);
+                    if (head != NULL) head_chars = (int)wcslen(head);
+                    free(head);
+                }
+            }
+            if (text != NULL) {
+                /* One string drawn twice with complementary clips, so the
+                 * coloured head and the rest can never drift apart. */
+                HFONT old = (HFONT)SelectObject(dc, font);
+                TEXTMETRICW metrics;
+                int text_length = (int)wcslen(text);
+                int split = area.left, text_y;
+                RECT clip = area;
+                GetTextMetricsW(dc, &metrics);
+                text_y = area.top + (area.bottom - area.top - metrics.tmHeight) / 2;
+                if (head_chars > 0 && head_chars <= text_length) {
+                    SIZE size = {0, 0};
+                    GetTextExtentPoint32W(dc, text, head_chars, &size);
+                    split += size.cx;
+                }
+                if (split > area.right) split = area.right;
+                SetBkMode(dc, TRANSPARENT);
+                if (split > area.left) {
+                    clip.right = split;
+                    SetTextColor(dc, axyne_win_color(AXYNE_WIN_COLOR_ACCENT));
+                    ExtTextOutW(dc, area.left, text_y, ETO_CLIPPED, &clip, text,
+                                (UINT)text_length, NULL);
+                }
+                clip.left = split;
+                clip.right = area.right;
+                SetTextColor(dc, axyne_win_color(AXYNE_WIN_COLOR_TEXT));
+                ExtTextOutW(dc, area.left, text_y, ETO_CLIPPED, &clip, text,
+                            (UINT)text_length, NULL);
+                SelectObject(dc, old);
+                free(text);
+            }
+        }
+        if (scroll) {
+            int track = rows * AXYNE_COMPLETION_ROW;
+            int thumb = track * rows / count;
+            int thumb_top;
+            if (thumb < 16) thumb = 16;
+            thumb_top = rows_top + (int)((long long)(track - thumb) * top / (count - rows));
+            axyne_pal_round_fill(dc, (RECT){width - 6, thumb_top, width - 3, thumb_top + thumb - 1},
+                                 1, axyne_pal_color(0x3a3e46));
+        }
+    }
+    BitBlt(target, paint.rcPaint.left, paint.rcPaint.top,
+           paint.rcPaint.right - paint.rcPaint.left, paint.rcPaint.bottom - paint.rcPaint.top,
+           dc, paint.rcPaint.left, paint.rcPaint.top, SRCCOPY);
+    SelectObject(dc, old_bitmap);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    EndPaint(window, &paint);
+}
+
+static void axyne_completion_list_refresh(AxyneWindowState *state)
+{
+    int count, top, selection, rows;
+    if (state == NULL || state->completion_list == NULL ||
+        !IsWindowVisible(state->completion_list))
+        return;
+    if (axyne_completion_scintilla_popup == NULL ||
+        SendMessageA(state->editor, SCI_AUTOCACTIVE, 0, 0) == 0) {
+        axyne_completion_list_hide(state);
+        return;
+    }
+    if (axyne_completion_list_metrics(state, &count, &top, &selection, &rows) &&
+        (count != state->completion_list_drawn[0] || top != state->completion_list_drawn[1] ||
+         selection != state->completion_list_drawn[2])) {
+        InvalidateRect(state->completion_list, NULL, FALSE);
+        UpdateWindow(state->completion_list);
+    }
+}
+
+static LRESULT CALLBACK axyne_completion_list_proc(HWND window, UINT message,
+                                                   WPARAM w_param, LPARAM l_param)
+{
+    AxyneWindowState *state = (AxyneWindowState *)GetWindowLongPtrW(window, GWLP_USERDATA);
+    switch (message) {
+    case WM_NCCREATE:
+        SetWindowLongPtrW(window, GWLP_USERDATA,
+                          (LONG_PTR)((CREATESTRUCTW *)l_param)->lpCreateParams);
+        break;
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        if (state != NULL) { axyne_completion_list_paint(window, state); return 0; }
+        break;
+    case WM_TIMER:
+        if (w_param == AXYNE_COMPLETION_TIMER) { axyne_completion_list_refresh(state); return 0; }
+        break;
+    case WM_LBUTTONDOWN: {
+        int count, top, selection, rows, y = GET_Y_LPARAM(l_param) - 1 - AXYNE_COMPLETION_PAD;
+        HWND list_box = axyne_completion_listbox();
+        if (state != NULL && list_box != NULL && y >= 0 &&
+            axyne_completion_list_metrics(state, &count, &top, &selection, &rows) &&
+            y / AXYNE_COMPLETION_ROW < rows && top + y / AXYNE_COMPLETION_ROW < count) {
+            SendMessageW(list_box, LB_SETCURSEL, (WPARAM)(top + y / AXYNE_COMPLETION_ROW), 0);
+            SendMessageA(state->editor, SCI_AUTOCCOMPLETE, 0, 0);
+        }
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        int count, top, selection, rows;
+        HWND list_box = axyne_completion_listbox();
+        if (state != NULL && list_box != NULL &&
+            axyne_completion_list_metrics(state, &count, &top, &selection, &rows)) {
+            int next = top - GET_WHEEL_DELTA_WPARAM(w_param) * 3 / WHEEL_DELTA;
+            if (next > count - rows) next = count - rows;
+            if (next < 0) next = 0;
+            SendMessageW(list_box, LB_SETTOPINDEX, (WPARAM)next, 0);
+            axyne_completion_list_refresh(state);
+        }
+        return 0;
+    }
+    default:
+        break;
+    }
+    return DefWindowProcW(window, message, w_param, l_param);
+}
+
+static int axyne_completion_list_ensure(AxyneWindowState *state)
+{
+    static int registered;
+    if (!registered) {
+        WNDCLASSEXW list_class = { sizeof(list_class) };
+        list_class.lpfnWndProc = axyne_completion_list_proc;
+        list_class.hInstance = GetModuleHandleW(NULL);
+        list_class.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
+        list_class.lpszClassName = L"AxyneCompletionList";
+        registered = RegisterClassExW(&list_class) != 0;
+        if (!registered) return 0;
+    }
+    if (state->completion_list == NULL) {
+        state->completion_list = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"AxyneCompletionList", L"",
+            WS_POPUP, 0, 0, 0, 0, state->main_window, NULL, GetModuleHandleW(NULL), state);
+        if (state->completion_list == NULL) return 0;
+        axyne_completion_no_transitions(state->completion_list, 0);
+    }
+    if (state->completion_list_font == NULL) {
+        wchar_t *family = state->preferences.editor.font_family[0] != '\0'
+            ? axyne_wide(state->preferences.editor.font_family) : NULL;
+        state->completion_list_font = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            FIXED_PITCH | FF_MODERN, family != NULL ? family : L"Cascadia Mono");
+        free(family);
+    }
+    return 1;
+}
+
+/* Sizes the list to its widest entry (8 rows at most) and puts it under the
+ * word being completed, inside the Axyne window: shifted left at the right
+ * edge and flipped above the caret line at the bottom edge. */
+static void axyne_completion_list_place(AxyneWindowState *state)
+{
+    HWND list_box = axyne_completion_listbox();
+    RECT bounds;
+    POINT word;
+    LRESULT caret, line_height;
+    int count, rows, widest = 0, width, height, x, y, i, caret_y;
+    HDC dc;
+    HFONT old;
+    if (list_box == NULL || !axyne_completion_list_ensure(state) ||
+        !GetClientRect(state->main_window, &bounds)) {
+        axyne_completion_list_hide(state);
+        return;
+    }
+    SetWindowPos(axyne_completion_scintilla_popup, NULL, -32000, -32000, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    count = (int)SendMessageW(list_box, LB_GETCOUNT, 0, 0);
+    if (count > (int)state->completion_item_count) count = (int)state->completion_item_count;
+    if (count <= 0) { axyne_completion_list_hide(state); return; }
+    rows = count < AXYNE_COMPLETION_MAX_ROWS ? count : AXYNE_COMPLETION_MAX_ROWS;
+    state->completion_list_rows = rows;
+    dc = GetDC(state->completion_list);
+    old = (HFONT)SelectObject(dc, state->completion_list_font != NULL
+                                  ? state->completion_list_font : state->ui_font);
+    for (i = 0; i < count && i < 500; ++i) {
+        wchar_t *text = axyne_wide(state->completion_item_text[i]);
+        SIZE size = {0, 0};
+        if (text == NULL) continue;
+        GetTextExtentPoint32W(dc, text, (int)wcslen(text), &size);
+        if (size.cx > widest) widest = size.cx;
+        free(text);
+    }
+    SelectObject(dc, old);
+    ReleaseDC(state->completion_list, dc);
+    width = widest + 2 * (1 + AXYNE_COMPLETION_PAD) + AXYNE_COMPLETION_TEXT_X + 12 +
+            (count > rows ? 6 : 0);
+    if (width < 160) width = 160;
+    if (width > 520) width = 520;
+    height = rows * AXYNE_COMPLETION_ROW + 2 * (1 + AXYNE_COMPLETION_PAD);
     MapWindowPoints(state->main_window, NULL, (POINT *)&bounds, 2);
     caret = SendMessageA(state->editor, SCI_GETCURRENTPOS, 0, 0);
-    caret_point.x = (LONG)SendMessageA(state->editor, SCI_POINTXFROMPOSITION, 0, caret);
-    caret_point.y = (LONG)SendMessageA(state->editor, SCI_POINTYFROMPOSITION, 0, caret);
-    ClientToScreen(state->editor, &caret_point);
+    word.x = (LONG)SendMessageA(state->editor, SCI_POINTXFROMPOSITION, 0,
+                                state->completion_shown_start);
+    word.y = (LONG)SendMessageA(state->editor, SCI_POINTYFROMPOSITION, 0, caret);
+    ClientToScreen(state->editor, &word);
     line_height = SendMessageA(state->editor, SCI_TEXTHEIGHT, 0, 0);
-    width = popup.right - popup.left;
-    height = popup.bottom - popup.top;
-    x = popup.left;
-    y = popup.top;
+    caret_y = word.y;
+    x = word.x - (1 + AXYNE_COMPLETION_PAD + AXYNE_COMPLETION_TEXT_X);
+    y = caret_y + (int)line_height + 2;
     if (width > bounds.right - bounds.left) width = bounds.right - bounds.left;
     if (x + width > bounds.right) x = bounds.right - width;
     if (x < bounds.left) x = bounds.left;
-    if (y + height > bounds.bottom) y = caret_point.y - height;
-    if (y < bounds.top) {
-        y = caret_point.y + (int)line_height;
-        if (y + height > bounds.bottom) height = bounds.bottom - y;
+    if (y + height > bounds.bottom) y = caret_y - height - 2;
+    if (y < bounds.top) y = bounds.top;
+    state->completion_list_drawn[0] = -1;
+    SetWindowPos(state->completion_list, HWND_TOP, x, y, width, height,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(state->completion_list, NULL, FALSE);
+    UpdateWindow(state->completion_list);
+    SetTimer(state->completion_list, AXYNE_COMPLETION_TIMER, 30, NULL);
+}
+
+static void axyne_completion_show_popup(AxyneWindowState *state, size_t prefix, const char *list)
+{
+    static int dwm_loaded;
+    if (!dwm_loaded) {
+        HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+        dwm_loaded = 1;
+        if (dwm != NULL)
+            axyne_dwm_set_attribute =
+                (AxyneDwmSetWindowAttribute)(void *)GetProcAddress(dwm, "DwmSetWindowAttribute");
     }
-    if (height < (int)line_height) return;
-    if (x != popup.left || y != popup.top || width != popup.right - popup.left ||
-        height != popup.bottom - popup.top)
-        SetWindowPos(search.found, NULL, x, y, width, height,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+    if (axyne_completion_hook == NULL)
+        axyne_completion_hook = SetWindowsHookExW(WH_CBT, axyne_completion_cbt_hook, NULL,
+                                                  GetCurrentThreadId());
+    axyne_completion_owner = state;
+    axyne_completion_in_show = 1;
+    SendMessageA(state->editor, SCI_AUTOCSHOW, (WPARAM)prefix, (LPARAM)list);
+    axyne_completion_in_show = 0;
+    if (axyne_completion_scintilla_popup == NULL ||
+        SendMessageA(state->editor, SCI_AUTOCACTIVE, 0, 0) == 0)
+        axyne_completion_list_hide(state);
+    else {
+        /* no prefix match (fuzzy LSP entry): keep the best ranked one picked */
+        HWND list_box = axyne_completion_listbox();
+        if (list_box != NULL && SendMessageW(list_box, LB_GETCURSEL, 0, 0) < 0)
+            SendMessageW(list_box, LB_SETCURSEL, 0, 0);
+        axyne_completion_list_place(state);
+    }
 }
 
 static void axyne_completion_detail_update(AxyneWindowState *state);
@@ -912,11 +1280,37 @@ static void axyne_completion_detail_update(AxyneWindowState *state);
 void axyne_win_completion_show_list(AxyneWindowState *state, size_t prefix,
                                     const char *list, char separator)
 {
+    LRESULT caret, start;
     if (state == NULL || state->editor == NULL || list == NULL) return;
+    caret = SendMessageA(state->editor, SCI_GETCURRENTPOS, 0, 0);
+    start = caret - (LRESULT)prefix;
+    /* Scintilla already narrows an open list as characters are typed; when
+     * the new list is the same one for the same word, re-showing it would only
+     * destroy and recreate the popup (a visible flash). */
+    if (SendMessageA(state->editor, SCI_AUTOCACTIVE, 0, 0) != 0 &&
+        state->completion_shown_list != NULL &&
+        state->completion_shown_start == start &&
+        strcmp(state->completion_shown_list, list) == 0) {
+        axyne_completion_detail_update(state);
+        return;
+    }
+    free(state->completion_shown_list);
+    state->completion_shown_list = _strdup(list);
+    state->completion_shown_start = start;
+    axyne_completion_items_set(state, list, separator);
     SendMessageA(state->editor, SCI_AUTOCSETIGNORECASE, 1, 0);
-    SendMessageA(state->editor, SCI_AUTOCSETAUTOHIDE, 1, 0);
+    /* LSP lists come ranked, not sorted: let Scintilla sort its own search
+     * index (custom order) or narrowing finds nothing and hides the list. */
+    SendMessageA(state->editor, SCI_AUTOCSETORDER, SC_ORDER_CUSTOM, 0);
+    /* LSP lists are already filtered fuzzily ("tl" finds timeLog), but
+     * Scintilla only matches the typed word as a prefix and would hide such a
+     * list at once; the LSP code cancels it itself when nothing matches. */
+    SendMessageA(state->editor, SCI_AUTOCSETAUTOHIDE, separator == '\n' ? 0 : 1, 0);
     SendMessageA(state->editor, SCI_AUTOCSETCHOOSESINGLE, 0, 0);
     SendMessageA(state->editor, SCI_AUTOCSETCANCELATSTART, 0, 0);
+    /* Thin border instead of the resizable thick frame, whose top edge
+     * paints as a white strip on Windows 10/11. */
+    SendMessageA(state->editor, SCI_AUTOCSETOPTIONS, SC_AUTOCOMPLETE_FIXED_SIZE, 0);
     SendMessageA(state->editor, SCI_AUTOCSETMAXHEIGHT, 8, 0);
     SendMessageA(state->editor, SCI_AUTOCSETMAXWIDTH, 60, 0);
     SendMessageA(state->editor, SCI_AUTOCSETSEPARATOR, (WPARAM)(unsigned char)separator, 0);
@@ -929,8 +1323,7 @@ void axyne_win_completion_show_list(AxyneWindowState *state, size_t prefix,
                  0xff000000u | axyne_win_color(AXYNE_WIN_COLOR_TEXT));
     SendMessageA(state->editor, SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_SELECTED_BACK,
                  0xff000000u | axyne_win_color(AXYNE_WIN_COLOR_SELECTION));
-    SendMessageA(state->editor, SCI_AUTOCSHOW, (WPARAM)prefix, (LPARAM)list);
-    axyne_fit_completion_popup(state);
+    axyne_completion_show_popup(state, prefix, list);
     axyne_completion_detail_update(state);
 }
 
@@ -1037,7 +1430,6 @@ static int axyne_completion_detail_text(AxyneWindowState *state, const char *wor
 static void axyne_completion_detail_update(AxyneWindowState *state)
 {
     static int registered;
-    AxyneCompletionPopupSearch search = { NULL };
     RECT popup, bounds, measure = { 0, 0, 360, 0 };
     wchar_t text[1024];
     char word[AXYNE_COMPLETION_MAX_WORD + 1];
@@ -1056,9 +1448,10 @@ static void axyne_completion_detail_update(AxyneWindowState *state)
     }
     SendMessageA(state->editor, SCI_AUTOCGETCURRENTTEXT, 0, (LPARAM)word);
     word[word_length] = '\0';
-    EnumThreadWindows(GetCurrentThreadId(), axyne_find_completion_popup, (LPARAM)&search);
-    if (!axyne_completion_detail_text(state, word) || search.found == NULL ||
-        !GetWindowRect(search.found, &popup) || !GetClientRect(state->main_window, &bounds)) {
+    if (!axyne_completion_detail_text(state, word) || state->completion_list == NULL ||
+        !IsWindowVisible(state->completion_list) ||
+        !GetWindowRect(state->completion_list, &popup) ||
+        !GetClientRect(state->main_window, &bounds)) {
         axyne_completion_detail_hide(state);
         return;
     }
@@ -1320,35 +1713,121 @@ static void axyne_load_workspace_preferences(AxyneWindowState *state,
     } else axyne_apply_preferences(state);
 }
 
+/* Lines of the output control that fit in its client area. */
+static int axyne_output_visible_lines(HWND output)
+{
+    RECT client;
+    TEXTMETRICW metrics;
+    HDC dc = GetDC(output);
+    HFONT font = (HFONT)SendMessageW(output, WM_GETFONT, 0, 0);
+    HGDIOBJ old = font != NULL ? SelectObject(dc, font) : NULL;
+    int lines = 1;
+    if (GetTextMetricsW(dc, &metrics) && metrics.tmHeight > 0 && GetClientRect(output, &client))
+        lines = (client.bottom - client.top) / metrics.tmHeight;
+    if (old != NULL) SelectObject(dc, old);
+    ReleaseDC(output, dc);
+    return lines > 0 ? lines : 1;
+}
+
+/* Appends process output (active code page bytes) to the output control.
+ * The EDIT control only breaks lines at CR LF, so bare LF becomes CR LF and a
+ * lone CR (progress redraws) is dropped; "[stderr] " starts every stderr
+ * line rather than every read chunk. Text is appended in place (no full
+ * rewrite) and the view follows the end unless it was scrolled up. */
 static void axyne_terminal_append(HWND output, const char *bytes, size_t length,
                                   AxyneProcessStream stream)
 {
-    int old_length, copied;
-    char *combined;
-    size_t prefix_length = stream == AXYNE_PROCESS_STDERR ? 9 : 0;
-    size_t keep;
+    static const char label[] = "[stderr] ";
+    const size_t label_length = sizeof(label) - 1;
+    const int limit = 1024 * 1024;
+    char *text;
+    size_t i, used = 0, lines = 1;
+    int at_line_start, total, last, first, at_bottom, text_length;
+    DWORD sel_start = 0, sel_end = 0;
     if (output == NULL || bytes == NULL || length == 0) return;
-    old_length = GetWindowTextLengthA(output);
-    if (old_length < 0) old_length = 0;
-    if (length > SIZE_MAX - (size_t)old_length - prefix_length - 1) return;
-    /* One buffer: the existing text is read straight into the front of the
-     * combined text instead of through a second copy of up to 1 MiB. */
-    combined = (char *)malloc((size_t)old_length + prefix_length + length + 1);
-    if (combined == NULL) return;
-    copied = GetWindowTextA(output, combined, old_length + 1);
-    if (copied < 0 || copied > old_length) copied = 0;
-    old_length = copied;
-    if (prefix_length != 0) memcpy(combined + old_length, "[stderr] ", prefix_length);
-    memcpy(combined + old_length + prefix_length, bytes, length);
-    combined[old_length + prefix_length + length] = '\0';
-    keep = strlen(combined);
-    if (keep > 1024 * 1024) {
-        memmove(combined, combined + keep - 1024 * 1024, 1024 * 1024);
-        combined[1024 * 1024] = '\0';
+    for (i = 0; i < length; ++i)
+        if (bytes[i] == '\n') ++lines;
+    if (length > (SIZE_MAX - 1) / 2 || lines > (SIZE_MAX - 2 * length - 1) / (label_length + 1))
+        return;
+    text = (char *)malloc(2 * length + lines * (label_length + 1) + 1);
+    if (text == NULL) return;
+    total = (int)SendMessageA(output, EM_GETLINECOUNT, 0, 0);
+    last = (int)SendMessageA(output, EM_LINEINDEX, (WPARAM)(total - 1), 0);
+    at_line_start = last < 0 || SendMessageA(output, EM_LINELENGTH, (WPARAM)last, 0) == 0;
+    for (i = 0; i < length; ++i) {
+        char ch = bytes[i];
+        if (ch == '\r') continue;
+        if (at_line_start && stream == AXYNE_PROCESS_STDERR && ch != '\n') {
+            memcpy(text + used, label, label_length);
+            used += label_length;
+        }
+        if (ch == '\n') {
+            text[used++] = '\r';
+            text[used++] = '\n';
+            at_line_start = 1;
+        } else {
+            text[used++] = ch;
+            at_line_start = 0;
+        }
     }
-    SetWindowTextA(output, combined);
-    SendMessageA(output, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
-    free(combined);
+    text[used] = '\0';
+    if (used == 0) { free(text); return; }
+
+    first = (int)SendMessageA(output, EM_GETFIRSTVISIBLELINE, 0, 0);
+    at_bottom = first + axyne_output_visible_lines(output) >= total;
+    SendMessageA(output, EM_GETSEL, (WPARAM)&sel_start, (LPARAM)&sel_end);
+    if (!at_bottom) SendMessageA(output, WM_SETREDRAW, FALSE, 0);
+    text_length = GetWindowTextLengthA(output);
+    if (text_length + (int)used > limit) {
+        /* drop whole lines from the front, about a quarter of the limit */
+        int cut_line = (int)SendMessageA(output, EM_LINEFROMCHAR,
+                                         (WPARAM)(text_length + (int)used - limit + limit / 4), 0);
+        int cut = (int)SendMessageA(output, EM_LINEINDEX, (WPARAM)(cut_line + 1), 0);
+        if (cut <= 0) cut = text_length;
+        SendMessageA(output, EM_SETSEL, 0, (LPARAM)cut);
+        SendMessageA(output, EM_REPLACESEL, FALSE, (LPARAM)"");
+        first -= cut_line + 1;
+        sel_start = sel_start > (DWORD)cut ? sel_start - (DWORD)cut : 0;
+        sel_end = sel_end > (DWORD)cut ? sel_end - (DWORD)cut : 0;
+        text_length -= cut;
+    }
+    SendMessageA(output, EM_SETSEL, (WPARAM)text_length, (LPARAM)text_length);
+    SendMessageA(output, EM_REPLACESEL, FALSE, (LPARAM)text);
+    if (at_bottom) {
+        int end = GetWindowTextLengthA(output);
+        SendMessageA(output, EM_SETSEL, (WPARAM)end, (LPARAM)end);
+        SendMessageA(output, EM_SCROLLCARET, 0, 0);
+    } else {
+        int now;
+        SendMessageA(output, EM_SETSEL, (WPARAM)sel_start, (LPARAM)sel_end);
+        now = (int)SendMessageA(output, EM_GETFIRSTVISIBLELINE, 0, 0);
+        if (first < 0) first = 0;
+        SendMessageA(output, EM_LINESCROLL, 0, (LPARAM)(first - now));
+        SendMessageA(output, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(output, NULL, TRUE);
+    }
+    free(text);
+}
+
+/* Bottom panel header actions: every tab shows the same seven buttons; the
+ * ones the selected tab cannot use are disabled (painted grey).
+ *   start  - starts the shell when none runs (all tabs)
+ *   stop   - shell on the terminal tab, build/run elsewhere
+ *   clear  - output text or terminal screen (not the problems list)
+ *   new session / split / collapse - terminal tab only
+ *   close  - all tabs */
+static void axyne_panel_actions_sync(AxyneWindowState *state)
+{
+    int terminal = state->panel_tab == AXYNE_WIN_PANEL_TERMINAL;
+    int shell_running = axyne_terminal_view_running(state->shell_view);
+    EnableWindow(state->terminal_start, !shell_running);
+    EnableWindow(state->terminal_stop,
+                 terminal ? shell_running : state->action_process != NULL);
+    EnableWindow(state->panel_clear, state->panel_tab != AXYNE_WIN_PANEL_PROBLEMS);
+    EnableWindow(state->terminal_new_session, terminal);
+    EnableWindow(state->terminal_split, terminal);
+    EnableWindow(state->terminal_collapse, terminal);
+    EnableWindow(state->panel_close, TRUE);
 }
 
 void axyne_refresh_action_controls(AxyneWindowState *state)
@@ -1364,9 +1843,7 @@ void axyne_refresh_action_controls(AxyneWindowState *state)
     debugger_active = axyne_debugger_is_active(&state->debugger);
     saved_document = document != NULL && !document->is_untitled &&
         document->path != NULL && !document->is_dirty;
-    EnableWindow(state->terminal_start, !axyne_terminal_view_running(state->shell_view));
-    EnableWindow(state->terminal_stop, state->panel_tab == AXYNE_WIN_PANEL_TERMINAL ?
-        axyne_terminal_view_running(state->shell_view) : terminal_active);
+    axyne_panel_actions_sync(state);
     EnableWindow(state->debug_start,
                  axyne_debugger_can_start(debugger_active, terminal_active,
                                           saved_document));
@@ -2313,6 +2790,9 @@ static void axyne_create_terminal_controls(HWND window, AxyneWindowState *state,
         WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL |
         WS_VSCROLL, 0, 0, 0, 0, window, (HMENU)AXYNE_TERMINAL_OUTPUT,
         instance, NULL);
+    /* EM_REPLACESEL appends stop at the default 32K limit: lift it. */
+    if (state->terminal_output != NULL)
+        SendMessageA(state->terminal_output, EM_SETLIMITTEXT, 0, 0);
     axyne_theme_editor_scrollbars(state->terminal_output, AXYNE_OUTPUT_BG);
     state->shell_view = axyne_terminal_view_create(window, instance);
     state->shell_views[0] = state->shell_view;
@@ -5454,22 +5934,22 @@ static int axyne_panel_header_height(const AxyneWindowState *state)
         ? AXYNE_UI_TERMINAL_HEADER : AXYNE_UI_PANEL_HEADER;
 }
 
+/* Every tab (terminal included) uses the output/problems tab text. */
 static HFONT axyne_panel_tab_font(const AxyneWindowState *state, int index)
 {
-    if (state->panel_tab != AXYNE_WIN_PANEL_TERMINAL) return state->font_small;
-    return index == AXYNE_WIN_PANEL_TERMINAL
-        ? state->font_glyph13_bold : state->font_glyph13;
+    (void)index;
+    return state->font_small;
 }
 
-/* Figma panel tabs: items start 8px past the explorer column. Output/problem
- * tabs use 11px text and 2px gaps; terminal uses 13px text and 24px gaps.
+/* Figma panel tabs: items start 8px past the explorer column, with 11px
+ * text and 2px gaps on every tab.
  * Paint and hit-test share these bounds. Disabled tabs take no room. */
 static RECT axyne_panel_tab_rect(AxyneWindowState *state, int index,
                                  int panel_top)
 {
     RECT rect = {0, panel_top, 0, panel_top + axyne_panel_header_height(state)};
     int x = axyne_sidebar_width(state) + 8;
-    int gap = state->panel_tab == AXYNE_WIN_PANEL_TERMINAL ? 24 : 2;
+    int gap = 2;
     int i;
     for (i = 0; i <= index && i < AXYNE_WIN_PANEL_COUNT; ++i) {
         int width;
@@ -9470,41 +9950,35 @@ static void axyne_layout(HWND window, AxyneWindowState *state)
                                  max(0, terminal_bottom - terminal_top), SWP_NOZORDER | SWP_NOACTIVATE);
                 ShowWindow(state->shell_views[i], shown ? SW_SHOW : SW_HIDE);
             }
-            SetWindowPos(state->terminal_new_session, NULL, width - 122, panel_action_top, 24, 22,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
+            {
+                /* One button row for every tab, terminal-sized (24x22):
+                 * start, stop, clear | new, split, collapse | close. */
+                int shown = !state->panel_hidden;
+                HWND actions[7];
+                int a;
+                actions[0] = state->terminal_start;
+                actions[1] = state->terminal_stop;
+                actions[2] = state->panel_clear;
+                actions[3] = state->terminal_new_session;
+                actions[4] = state->terminal_split;
+                actions[5] = state->terminal_collapse;
+                actions[6] = state->panel_close;
+                for (a = 0; a < 7; ++a) {
+                    SetWindowPos(actions[a], NULL, width - 36 - (6 - a) * 30,
+                                 panel_action_top, 24, 22,
+                                 SWP_NOZORDER | SWP_NOACTIVATE);
+                    ShowWindow(actions[a], shown ? SW_SHOW : SW_HIDE);
+                }
+            }
             SetWindowPos(state->terminal_next_session, NULL, width - 168,
                          bottom_top + axyne_panel_height(state) - 32, 110, 18,
                          SWP_NOZORDER | SWP_NOACTIVATE);
-            SetWindowPos(state->terminal_split, NULL, width - 92, panel_action_top, 24, 22,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
-            SetWindowPos(state->terminal_collapse, NULL, width - 62, panel_action_top, 24, 22,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
-            ShowWindow(state->terminal_new_session,
-                       terminal_selected && !state->panel_hidden ? SW_SHOW : SW_HIDE);
             ShowWindow(state->terminal_next_session,
                        terminal_selected && !state->panel_hidden && !state->panel_collapsed ? SW_SHOW : SW_HIDE);
-            ShowWindow(state->terminal_split,
-                       terminal_selected && !state->panel_hidden ? SW_SHOW : SW_HIDE);
-            ShowWindow(state->terminal_collapse,
-                       terminal_selected && !state->panel_hidden ? SW_SHOW : SW_HIDE);
         }
-        SetWindowPos(state->terminal_start, NULL, width - 172, panel_action_top,
-                     52, 22, SWP_NOZORDER | SWP_NOACTIVATE);
-        SetWindowPos(state->terminal_stop, NULL, width - 116, panel_action_top,
-                     48, 22, SWP_NOZORDER | SWP_NOACTIVATE);
-        SetWindowPos(state->panel_clear, NULL, width - 62, panel_action_top,
-                     24, 22, SWP_NOZORDER | SWP_NOACTIVATE);
-        SetWindowPos(state->panel_close, NULL, width - 36, panel_action_top,
-                     24, 22, SWP_NOZORDER | SWP_NOACTIVATE);
-        ShowWindow(state->panel_clear,
-                   state->panel_hidden || terminal_selected ? SW_HIDE : SW_SHOW);
-        ShowWindow(state->panel_close, state->panel_hidden ? SW_HIDE : SW_SHOW);
         ShowWindow(state->terminal_output,
                    output_shown ? SW_SHOW : SW_HIDE);
-        ShowWindow(state->terminal_start,
-                   state->panel_hidden || terminal_selected ? SW_HIDE : SW_SHOW);
-        ShowWindow(state->terminal_stop,
-                   state->panel_hidden || terminal_selected ? SW_HIDE : SW_SHOW);
+        axyne_panel_actions_sync(state);
         ShowWindow(state->debug_start, SW_HIDE);
         ShowWindow(state->debug_pause, SW_HIDE);
         ShowWindow(state->debug_continue, SW_HIDE);
@@ -9956,7 +10430,7 @@ static void axyne_paint_shell(HWND window, AxyneWindowState *state)
                            selected && !AXYNE_REFERENCE ? AXYNE_TEXT : AXYNE_MUTED,
                            label, axyne_panel_tab_label(state, i), DT_LEFT);
             if (selected) {
-                int indicator_height = state->panel_tab == AXYNE_WIN_PANEL_TERMINAL ? 2 : 3;
+                int indicator_height = 3;
                 axyne_fill(dc, rect.left, rect.bottom - indicator_height,
                            rect.right, rect.bottom, AXYNE_INDICATOR);
             }
@@ -10767,7 +11241,6 @@ static LRESULT CALLBACK axyne_window_proc(HWND window, UINT message,
         state->font_tiny = axyne_make_ui_font(-10, FW_NORMAL);
         state->font_bold = axyne_make_ui_font(-11, FW_BOLD);
         state->font_glyph13 = axyne_make_ui_font(-13, FW_NORMAL);
-        state->font_glyph13_bold = axyne_make_ui_font(-13, FW_BOLD);
         state->font_glyph14 = axyne_make_ui_font(-14, FW_NORMAL);
         state->font_dot = axyne_make_ui_font(-7, FW_NORMAL);
         state->font_output = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE,
@@ -11350,7 +11823,7 @@ static LRESULT CALLBACK axyne_window_proc(HWND window, UINT message,
             axyne_fill(item->hDC, rect.left, rect.top, rect.right, rect.bottom,
                 item->CtlID == AXYNE_TERMINAL_NEXT_SESSION ? AXYNE_PANEL
                 : (item->itemState & ODS_SELECTED) != 0 ? AXYNE_SELECTION_BG : AXYNE_BUTTON_BG);
-            axyne_text_rect(item->hDC, font, disabled ? AXYNE_MUTED : AXYNE_TEXT,
+            axyne_text_rect(item->hDC, font, disabled ? AXYNE_ICON_OFF : AXYNE_TEXT,
                            rect, label, text_flags);
             if ((item->itemState & ODS_FOCUS) != 0) {
                 InflateRect(&rect, -2, -2);
@@ -11564,13 +12037,17 @@ static LRESULT CALLBACK axyne_window_proc(HWND window, UINT message,
             axyne_update_title(window, state);
         }
         if (header != NULL && header->hwndFrom == state->editor) {
-            if (header->code == SCN_AUTOCSELECTIONCHANGE)
+            if (header->code == SCN_AUTOCSELECTIONCHANGE) {
+                axyne_completion_list_refresh(state);
                 axyne_completion_detail_update(state);
-            else if (header->code == SCN_AUTOCCANCELLED || header->code == SCN_AUTOCCOMPLETED ||
-                     header->code == SCN_AUTOCSELECTION ||
-                     (header->code == SCN_UPDATEUI &&
-                      SendMessageA(state->editor, SCI_AUTOCACTIVE, 0, 0) == 0))
-                axyne_completion_detail_hide(state);
+            } else if (header->code == SCN_AUTOCCANCELLED || header->code == SCN_AUTOCCOMPLETED ||
+                       header->code == SCN_AUTOCSELECTION ||
+                       (header->code == SCN_UPDATEUI &&
+                        SendMessageA(state->editor, SCI_AUTOCACTIVE, 0, 0) == 0)) {
+                axyne_completion_list_hide(state);
+            } else if (header->code == SCN_UPDATEUI) {
+                axyne_completion_list_refresh(state);
+            }
         }
         if (header != NULL && header->hwndFrom == state->editor && !state->loading_editor)
             axyne_win_hooks_editor_notify(state, (const SCNotification *)l_param);
@@ -11735,7 +12212,18 @@ static LRESULT CALLBACK axyne_window_proc(HWND window, UINT message,
             if (state->font_tiny != NULL) DeleteObject(state->font_tiny);
             if (state->font_bold != NULL) DeleteObject(state->font_bold);
             if (state->font_glyph13 != NULL) DeleteObject(state->font_glyph13);
-            if (state->font_glyph13_bold != NULL) DeleteObject(state->font_glyph13_bold);
+            free(state->completion_shown_list);
+            state->completion_shown_list = NULL;
+            free(state->completion_items);
+            free((void *)state->completion_item_text);
+            state->completion_items = NULL;
+            state->completion_item_text = NULL;
+            state->completion_item_count = 0;
+            if (state->completion_list != NULL) DestroyWindow(state->completion_list);
+            state->completion_list = NULL;
+            if (state->completion_list_font != NULL) DeleteObject(state->completion_list_font);
+            state->completion_list_font = NULL;
+            if (axyne_completion_owner == state) axyne_completion_owner = NULL;
             if (state->font_glyph14 != NULL) DeleteObject(state->font_glyph14);
             if (state->font_dot != NULL) DeleteObject(state->font_dot);
             if (state->font_output != NULL) DeleteObject(state->font_output);

@@ -9,7 +9,7 @@
  * case-insensitively) and issue SCI_AUTOCSHOW themselves. */
 
 /* A prefix shorter than this many characters shows no suggestions. */
-#define AXYNE_COMPLETION_MIN_PREFIX 2
+#define AXYNE_COMPLETION_MIN_PREFIX 1
 /* At most this many suggestions are returned. */
 #define AXYNE_COMPLETION_MAX_ITEMS 200
 /* Only this many bytes around the caret are scanned for document words. */
