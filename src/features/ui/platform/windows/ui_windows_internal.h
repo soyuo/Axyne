@@ -214,6 +214,18 @@ typedef struct AxyneWindowState {
     AxyneRuntimeList runtime_result; /* written by runtime_thread only */
     HWND completion_detail; /* detail panel beside the completion list */
     char completion_detail_text[1024];
+    /* Last list given to SCI_AUTOCSHOW and where its word started: the same
+     * list for the same word is not shown again (no popup flicker). */
+    char *completion_shown_list;
+    LRESULT completion_shown_start;
+    /* Axyne's own completion popup mirroring Scintilla's hidden list. */
+    HWND completion_list;
+    HFONT completion_list_font;
+    char *completion_items;            /* list copy, entries split in place */
+    const char **completion_item_text; /* display text of each entry */
+    size_t completion_item_count;
+    int completion_list_rows;
+    int completion_list_drawn[3];      /* count, top row, selection last painted */
     AxyneLanguagePlan pending_plan; /* run step that follows a successful build */
     int pending_run;
     AxyneDebugger debugger;
@@ -564,6 +576,9 @@ int axyne_win_capture_editor(AxyneWindowState *state);
 int axyne_win_completion_blocked(AxyneWindowState *state);
 void axyne_win_completion_show_list(AxyneWindowState *state, size_t prefix,
                                     const char *list, char separator);
+/* Nonzero when the active document's language server answers completion, so
+ * the word list stays out of the way of the server's list. */
+int axyne_win_lsp_handles_completion(AxyneWindowState *state);
 /* Starts/opens the current file in its language server. */
 int axyne_win_lsp_open_active(AxyneWindowState *state);
 /* Opens `path` in a normal tab (or activates its tab) and, when `line` is

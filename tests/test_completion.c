@@ -69,9 +69,13 @@ static int test_document_words(void)
 static int test_prefix_rules(void)
 {
     size_t prefix = 7;
-    CHECK(build_at_marker("abc a|", NULL, 0, &prefix) == NULL);
-    CHECK(prefix == 0);
+    char *list = build_at_marker("abc a|", NULL, 0, &prefix);
+    CHECK(list != NULL && prefix == 1); /* one character is enough */
+    CHECK(strcmp(list, "abc") == 0);
+    free(list);
+    prefix = 7;
     CHECK(build_at_marker("abc \n|", NULL, 0, &prefix) == NULL);
+    CHECK(prefix == 0);
     CHECK(build_at_marker("123456 12|", NULL, 0, &prefix) == NULL); /* digit start */
     CHECK(build_at_marker("ab ab|", NULL, 0, &prefix) == NULL);     /* only itself */
     CHECK(axyne_completion_build(NULL, 0, 0, NULL, 0, NULL) == NULL);
@@ -135,9 +139,12 @@ static int test_utf8(void)
     CHECK(list != NULL && prefix == 6); /* two characters, six bytes */
     CHECK(strcmp(list, "\xed\x95\x9c\xea\xb8\x80\xec\x9d\xb4\xeb\xa6\x84") == 0);
     free(list);
-    /* one multi-byte character is below the two-character minimum */
-    CHECK(build_at_marker("\xed\x95\x9c\xea\xb8\x80 \xed\x95\x9c|", NULL, 0,
-                          &prefix) == NULL);
+    /* one multi-byte character is enough */
+    list = build_at_marker("\xed\x95\x9c\xea\xb8\x80 \xed\x95\x9c|", NULL, 0,
+                           &prefix);
+    CHECK(list != NULL && prefix == 3);
+    CHECK(strcmp(list, "\xed\x95\x9c\xea\xb8\x80") == 0);
+    free(list);
     /* a stray continuation byte and invalid UTF-8 must not crash */
     list = build_at_marker("a\x80\x80 \xff\xfe ab\x80|", NULL, 0, &prefix);
     free(list);

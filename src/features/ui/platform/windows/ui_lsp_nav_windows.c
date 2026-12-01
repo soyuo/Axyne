@@ -195,6 +195,15 @@ static int axyne_win_lsp_document_supported(const AxyneDocument *document)
         axyne_syntax_completes(axyne_syntax_for_path(document->path));
 }
 
+int axyne_win_lsp_handles_completion(AxyneWindowState *state)
+{
+    AxyneDocument *document;
+    if (state == NULL || state->lsp == NULL || state->lsp_nav_ui == NULL) return 0;
+    document = axyne_win_active_document(state);
+    return axyne_win_lsp_document_supported(document) &&
+        state->lsp_language == axyne_language_for_path(document->path);
+}
+
 static void axyne_win_lsp_clear_request_paths(struct AxyneWinLspNavUi *ui)
 {
     if (ui == NULL) return;
